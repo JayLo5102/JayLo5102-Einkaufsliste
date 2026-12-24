@@ -614,7 +614,7 @@
       }
 
       .item-delete {
-        width: 50px;
+        width: 44px;
         min-height: 44px;
         display: flex;
         align-items: center;
@@ -632,6 +632,77 @@
       .item-delete:active {
         color: var(--danger);
         background-color: var(--danger-soft);
+      }
+
+      /* Drag-&-Drop-Griff für Einträge */
+      .item-drag-handle {
+        width: 40px;
+        min-height: 44px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--border-strong);
+        flex-shrink: 0;
+        cursor: grab;
+        touch-action: none;
+        user-select: none;
+        -webkit-user-select: none;
+        transition: color 140ms var(--ease), background-color 140ms var(--ease);
+      }
+
+      .item-drag-handle:hover,
+      .item-drag-handle:focus-visible {
+        color: var(--text-secondary);
+        background-color: var(--surface-subtle);
+      }
+
+      .item-drag-handle:active {
+        cursor: grabbing;
+        color: var(--accent);
+      }
+
+      body.is-dragging,
+      body.is-dragging * {
+        cursor: grabbing !important;
+        user-select: none !important;
+        -webkit-user-select: none !important;
+      }
+
+      .item-row.is-drag-source {
+        opacity: 0.25;
+        background-color: var(--surface-subtle);
+      }
+
+      .item-card.is-drop-target {
+        border-color: var(--accent);
+        box-shadow: 0 0 0 1px rgba(31, 110, 74, 0.25);
+      }
+
+      .drag-ghost {
+        position: fixed;
+        z-index: 95;
+        margin: 0;
+        list-style: none;
+        pointer-events: none;
+        background-color: var(--surface);
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius-md);
+        box-shadow: 0 12px 32px rgba(24, 34, 27, 0.18), 0 2px 6px rgba(24, 34, 27, 0.08);
+        opacity: 0.96;
+        will-change: transform;
+        display: flex;
+        align-items: stretch;
+        overflow: hidden;
+      }
+
+      .drop-indicator {
+        position: fixed;
+        z-index: 94;
+        height: 3px;
+        border-radius: 999px;
+        background-color: var(--accent);
+        pointer-events: none;
+        box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.85);
       }
 
       /* Erledigt-Bereich */
@@ -1796,6 +1867,7 @@
         let pendingImport = null;
         let lastUndoHandler = null;
         let toastTimer = null;
+        let activeDrag = null;
 
         // Zustand im Kategorien-Dialog
         let editingCategoryId = null;
@@ -1956,19 +2028,52 @@
             typeof raw.createdAt === "number" && Number.isFinite(raw.createdAt)
               ? raw.createdAt
               : Date.now();
-          return { id, name, qty, category, done, createdAt };
+          const order =
+            typeof raw.order === "number" && Number.isFinite(raw.order) ? raw.order : undefined;
+          const result = { id, name, qty, category, done, createdAt };
+          if (order !== undefined) result.order = order;
+          return result;
+        }
+
+        function sortGroupItems(list) {
+          return list.sort((a, b) => {
+            const oa = typeof a.order === "number" && Number.isFinite(a.order) ? a.order : a.createdAt;
+            const ob = typeof b.order === "number" && Number.isFinite(b.order) ? b.order : b.createdAt;
+            if (oa !== ob) return oa - ob;
+            return a.createdAt - b.createdAt;
+          });
+        }
+
+        function getNextOrderForCategory(categoryId) {
+          let maxOrder = -1;
+          for (const item of items) {
+            if (item.done || item.category !== categoryId) continue;
+            const val = typeof item.order === "number" && Number.isFinite(item.order) ? item.order : null;
+            if (val !== null && val > maxOrder) maxOrder = val;
+          }
+          if (maxOrder === -1) {
+            return items.filter((item) => !item.done && item.category === categoryId).length;
+          }
+          return maxOrder + 1;
         }
 
         function makeSampleList() {
           const base = Date.now();
-          return SAMPLE_ITEMS.map((sample, index) => ({
-            id: createId(),
-            name: sample.name,
-            qty: sample.qty,
-            category: normalizeCategory(sample.category),
-            done: sample.done,
-            createdAt: base + index,
-          }));
+          const counters = new Map();
+          return SAMPLE_ITEMS.map((sample, index) => {
+            const cat = normalizeCategory(sample.category);
+            const order = counters.get(cat) || 0;
+            counters.set(cat, order + 1);
+            return {
+              id: createId(),
+              name: sample.name,
+              qty: sample.qty,
+              category: cat,
+              done: sample.done,
+              createdAt: base + index,
+              order: order,
+            };
+          });
         }
 
         function loadFromStorage() {
@@ -2059,9 +2164,11 @@
           return span;
         }
 
-        function createItemRow(item, showCategoryMeta) {
+        function createItemRow(item, showCategoryMeta, enableDrag) {
           const li = document.createElement("li");
           li.className = item.done ? "item-row is-done" : "item-row";
+          li.dataset.itemId = item.id;
+          li.dataset.category = item.category;
 
           const toggleBtn = document.createElement("button");
           toggleBtn.type = "button";
@@ -2122,6 +2229,34 @@
           toggleBtn.appendChild(checkbox);
           toggleBtn.appendChild(content);
 
+          li.appendChild(toggleBtn);
+
+          if (enableDrag) {
+            const dragBtn = document.createElement("button");
+            dragBtn.type = "button";
+            dragBtn.className = "item-drag-handle";
+            dragBtn.setAttribute(
+              "aria-label",
+              item.name + " verschieben (ziehen oder Pfeiltasten hoch/runter)"
+            );
+            dragBtn.title = "Zum Verschieben ziehen";
+            dragBtn.innerHTML =
+              '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.7"/><circle cx="15" cy="6" r="1.7"/><circle cx="9" cy="12" r="1.7"/><circle cx="15" cy="12" r="1.7"/><circle cx="9" cy="18" r="1.7"/><circle cx="15" cy="18" r="1.7"/></svg>';
+            dragBtn.addEventListener("pointerdown", function (event) {
+              startItemDrag(event, li, item, dragBtn);
+            });
+            dragBtn.addEventListener("keydown", function (event) {
+              if (event.key === "ArrowUp") {
+                event.preventDefault();
+                nudgeItemOrder(item.id, -1);
+              } else if (event.key === "ArrowDown") {
+                event.preventDefault();
+                nudgeItemOrder(item.id, 1);
+              }
+            });
+            li.appendChild(dragBtn);
+          }
+
           const delBtn = document.createElement("button");
           delBtn.type = "button";
           delBtn.className = "item-delete";
@@ -2132,9 +2267,321 @@
             deleteItem(item.id);
           });
 
-          li.appendChild(toggleBtn);
           li.appendChild(delBtn);
           return li;
+        }
+
+        // Drag-&-Drop-Logik (Pointer Events: funktioniert auf Mac & iPhone Touch)
+        function moveItemToPosition(itemId, targetCategoryId, beforeItemId) {
+          const movingItem = items.find((entry) => entry.id === itemId && !entry.done);
+          if (!movingItem) return false;
+
+          const sourceCategoryId = movingItem.category;
+          const prevItems = items.map((entry) => ({ ...entry }));
+
+          const sourceOrdered = sortGroupItems(
+            items.filter((entry) => !entry.done && entry.category === sourceCategoryId)
+          );
+          const oldIndex = sourceOrdered.findIndex((entry) => entry.id === itemId);
+
+          const isSameCategory = sourceCategoryId === targetCategoryId;
+          const targetOrdered = isSameCategory
+            ? sourceOrdered.filter((entry) => entry.id !== itemId)
+            : sortGroupItems(
+                items.filter((entry) => !entry.done && entry.category === targetCategoryId)
+              );
+
+          let insertIndex = targetOrdered.length;
+          if (beforeItemId) {
+            const foundIdx = targetOrdered.findIndex((entry) => entry.id === beforeItemId);
+            if (foundIdx !== -1) insertIndex = foundIdx;
+          }
+
+          if (isSameCategory && insertIndex === oldIndex) {
+            return false;
+          }
+
+          const updatedMoving = { ...movingItem, category: targetCategoryId };
+          targetOrdered.splice(insertIndex, 0, updatedMoving);
+
+          const orderUpdates = new Map();
+          targetOrdered.forEach((entry, idx) => {
+            orderUpdates.set(entry.id, { order: idx, category: targetCategoryId });
+          });
+
+          if (!isSameCategory) {
+            const remainingSource = sourceOrdered.filter((entry) => entry.id !== itemId);
+            remainingSource.forEach((entry, idx) => {
+              orderUpdates.set(entry.id, { order: idx, category: sourceCategoryId });
+            });
+          }
+
+          const nextItems = items.map((entry) => {
+            const upd = orderUpdates.get(entry.id);
+            return upd ? { ...entry, order: upd.order, category: upd.category } : entry;
+          });
+
+          saveItems(nextItems);
+
+          if (!isSameCategory) {
+            showToast(
+              "„" + movingItem.name + "“ nach „" + targetCategoryId + "“ verschoben",
+              "Rückgängig",
+              function () {
+                saveItems(prevItems);
+              }
+            );
+          }
+          return true;
+        }
+
+        function nudgeItemOrder(itemId, delta) {
+          const item = items.find((entry) => entry.id === itemId && !entry.done);
+          if (!item) return;
+          const ordered = sortGroupItems(
+            items.filter((entry) => !entry.done && entry.category === item.category)
+          );
+          const idx = ordered.findIndex((entry) => entry.id === itemId);
+          const nextIdx = idx + delta;
+          if (idx === -1 || nextIdx < 0 || nextIdx >= ordered.length) return;
+
+          const reordered = ordered.slice();
+          const [moved] = reordered.splice(idx, 1);
+          reordered.splice(nextIdx, 0, moved);
+
+          const orderMap = new Map();
+          reordered.forEach((entry, i) => orderMap.set(entry.id, i));
+
+          const nextItems = items.map((entry) =>
+            orderMap.has(entry.id) ? { ...entry, order: orderMap.get(entry.id) } : entry
+          );
+          saveItems(nextItems);
+
+          const newHandle = openGroupsEl.querySelector(
+            '.item-row[data-item-id="' + CSS.escape(itemId) + '"] .item-drag-handle'
+          );
+          if (newHandle) newHandle.focus();
+        }
+
+        function computeDropTarget(clientY) {
+          const cards = Array.from(openGroupsEl.querySelectorAll(".item-card[data-category]"));
+          if (cards.length === 0) return null;
+
+          // Zunächst prüfen, ob der Zeiger direkt über einer Kategorie-Karte liegt
+          let targetCard = cards.find((card) => {
+            const r = card.getBoundingClientRect();
+            return clientY >= r.top && clientY <= r.bottom;
+          });
+
+          // Sonst die nächstgelegene Kategorie-Karte wählen
+          if (!targetCard) {
+            let bestDist = Infinity;
+            for (const card of cards) {
+              const r = card.getBoundingClientRect();
+              const dist = Math.min(Math.abs(clientY - r.top), Math.abs(clientY - r.bottom));
+              if (dist < bestDist) {
+                bestDist = dist;
+                targetCard = card;
+              }
+            }
+          }
+
+          if (!targetCard) return null;
+          const cardRect = targetCard.getBoundingClientRect();
+          const categoryId = targetCard.dataset.category;
+          const rows = Array.from(targetCard.querySelectorAll(".item-row[data-item-id]")).filter(
+            (row) => !activeDrag || row.dataset.itemId !== activeDrag.itemId
+          );
+
+          let beforeItemId = null;
+          let indicatorY = cardRect.top;
+
+          if (rows.length === 0) {
+            indicatorY = cardRect.top + cardRect.height / 2;
+          } else {
+            indicatorY = rows[rows.length - 1].getBoundingClientRect().bottom;
+            for (const row of rows) {
+              const r = row.getBoundingClientRect();
+              if (clientY < r.top + r.height / 2) {
+                beforeItemId = row.dataset.itemId;
+                indicatorY = r.top;
+                break;
+              }
+            }
+          }
+
+          return {
+            categoryId: categoryId,
+            beforeItemId: beforeItemId,
+            card: targetCard,
+            indicatorLeft: cardRect.left + 12,
+            indicatorWidth: Math.max(0, cardRect.width - 24),
+            indicatorY: indicatorY,
+          };
+        }
+
+        function updateDragVisuals(drag, clientY) {
+          if (!drag.started) return;
+          const dy = clientY - drag.startY;
+          drag.ghost.style.transform = "translate3d(0, " + dy + "px, 0) scale(1.015)";
+
+          const target = computeDropTarget(clientY);
+          drag.dropTarget = target;
+
+          for (const card of openGroupsEl.querySelectorAll(".item-card.is-drop-target")) {
+            card.classList.remove("is-drop-target");
+          }
+
+          if (target) {
+            if (target.categoryId !== drag.sourceCategory) {
+              target.card.classList.add("is-drop-target");
+            }
+            drag.indicator.style.left = target.indicatorLeft + "px";
+            drag.indicator.style.width = target.indicatorWidth + "px";
+            drag.indicator.style.top = target.indicatorY - 1.5 + "px";
+            drag.indicator.hidden = false;
+          } else {
+            drag.indicator.hidden = true;
+          }
+        }
+
+        function stopAutoScroll(drag) {
+          if (drag && drag.scrollRaf) {
+            cancelAnimationFrame(drag.scrollRaf);
+            drag.scrollRaf = 0;
+          }
+        }
+
+        function stepAutoScroll() {
+          if (!activeDrag || !activeDrag.started) return;
+          const edge = 72;
+          const y = activeDrag.lastClientY;
+          let speed = 0;
+          if (y < edge) {
+            speed = -Math.ceil(((edge - y) / edge) * 14);
+          } else if (y > window.innerHeight - edge) {
+            speed = Math.ceil(((y - (window.innerHeight - edge)) / edge) * 14);
+          }
+          if (speed !== 0) {
+            window.scrollBy(0, speed);
+            updateDragVisuals(activeDrag, activeDrag.lastClientY);
+            activeDrag.scrollRaf = requestAnimationFrame(stepAutoScroll);
+          } else {
+            activeDrag.scrollRaf = 0;
+          }
+        }
+
+        function cleanupActiveDrag(commitDrop) {
+          if (!activeDrag) return;
+          const drag = activeDrag;
+          activeDrag = null;
+
+          stopAutoScroll(drag);
+
+          window.removeEventListener("pointermove", drag.onMove);
+          window.removeEventListener("pointerup", drag.onUp);
+          window.removeEventListener("pointercancel", drag.onCancel);
+
+          if (drag.started) {
+            document.body.classList.remove("is-dragging");
+            drag.sourceLi.classList.remove("is-drag-source");
+            if (drag.ghost) drag.ghost.remove();
+            if (drag.indicator) drag.indicator.remove();
+            for (const card of openGroupsEl.querySelectorAll(".item-card.is-drop-target")) {
+              card.classList.remove("is-drop-target");
+            }
+          }
+
+          if (commitDrop && drag.started && drag.dropTarget) {
+            moveItemToPosition(
+              drag.itemId,
+              drag.dropTarget.categoryId,
+              drag.dropTarget.beforeItemId
+            );
+          }
+        }
+
+        function startItemDrag(event, li, item, handle) {
+          if (event.button !== 0 || activeDrag) return;
+          event.preventDefault();
+
+          const rect = li.getBoundingClientRect();
+          const drag = {
+            itemId: item.id,
+            sourceCategory: item.category,
+            sourceLi: li,
+            sourceRect: rect,
+            pointerId: event.pointerId,
+            startY: event.clientY,
+            lastClientY: event.clientY,
+            started: false,
+            ghost: null,
+            indicator: null,
+            dropTarget: null,
+            scrollRaf: 0,
+            onMove: null,
+            onUp: null,
+            onCancel: null,
+          };
+
+          drag.onMove = function (moveEvent) {
+            if (moveEvent.pointerId !== drag.pointerId) return;
+            drag.lastClientY = moveEvent.clientY;
+
+            if (!drag.started) {
+              if (Math.abs(moveEvent.clientY - drag.startY) < 4) return;
+              drag.started = true;
+              document.body.classList.add("is-dragging");
+              li.classList.add("is-drag-source");
+
+              const ghost = li.cloneNode(true);
+              ghost.className = "drag-ghost";
+              ghost.style.left = rect.left + "px";
+              ghost.style.top = rect.top + "px";
+              ghost.style.width = rect.width + "px";
+              ghost.style.height = rect.height + "px";
+              document.body.appendChild(ghost);
+              drag.ghost = ghost;
+
+              const indicator = document.createElement("div");
+              indicator.className = "drop-indicator";
+              indicator.hidden = true;
+              document.body.appendChild(indicator);
+              drag.indicator = indicator;
+            }
+
+            moveEvent.preventDefault();
+            updateDragVisuals(drag, moveEvent.clientY);
+
+            if (!drag.scrollRaf) {
+              const edge = 72;
+              if (moveEvent.clientY < edge || moveEvent.clientY > window.innerHeight - edge) {
+                drag.scrollRaf = requestAnimationFrame(stepAutoScroll);
+              }
+            }
+          };
+
+          drag.onUp = function (upEvent) {
+            if (upEvent.pointerId !== drag.pointerId) return;
+            cleanupActiveDrag(true);
+          };
+
+          drag.onCancel = function (cancelEvent) {
+            if (cancelEvent.pointerId !== drag.pointerId) return;
+            cleanupActiveDrag(false);
+          };
+
+          activeDrag = drag;
+
+          try {
+            handle.setPointerCapture(event.pointerId);
+          } catch {
+            // Fallback über window-Listener reicht aus
+          }
+
+          window.addEventListener("pointermove", drag.onMove, { passive: false });
+          window.addEventListener("pointerup", drag.onUp);
+          window.addEventListener("pointercancel", drag.onCancel);
         }
 
         function renderHeaderAndProgress(openCount, doneCount) {
@@ -2260,10 +2707,11 @@
             if (!groupItems || groupItems.length === 0) continue;
             renderedGroupCount++;
 
-            groupItems.sort((a, b) => a.createdAt - b.createdAt);
+            sortGroupItems(groupItems);
 
             const section = document.createElement("section");
             section.className = "category-group";
+            section.dataset.category = cat.id;
             section.setAttribute("aria-label", cat.id);
 
             const header = document.createElement("div");
@@ -2287,11 +2735,13 @@
 
             const card = document.createElement("div");
             card.className = "item-card";
+            card.dataset.category = cat.id;
 
             const ul = document.createElement("ul");
             ul.className = "item-list";
+            ul.dataset.category = cat.id;
             for (const item of groupItems) {
-              ul.appendChild(createItemRow(item, false));
+              ul.appendChild(createItemRow(item, false, true));
             }
             card.appendChild(ul);
 
@@ -2332,7 +2782,7 @@
             doneListEl.textContent = "";
             const sortedDone = [...doneItems].sort((a, b) => b.createdAt - a.createdAt);
             for (const item of sortedDone) {
-              doneListEl.appendChild(createItemRow(item, true));
+              doneListEl.appendChild(createItemRow(item, true, false));
             }
           }
         }
@@ -2353,6 +2803,7 @@
             category: cleanCategory,
             done: false,
             createdAt: Date.now(),
+            order: getNextOrderForCategory(cleanCategory),
           };
 
           try {
@@ -3024,7 +3475,9 @@
 
         document.addEventListener("keydown", function (event) {
           if (event.key === "Escape") {
-            if (!importModal.hidden) {
+            if (activeDrag) {
+              cleanupActiveDrag(false);
+            } else if (!importModal.hidden) {
               closeImportModal();
             } else if (!categoriesModal.hidden) {
               if (!catEditorView.hidden) {
